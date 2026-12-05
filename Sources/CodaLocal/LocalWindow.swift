@@ -14,6 +14,8 @@ public struct LocalWindow: View {
     @State private var picker = false
     @State private var importTypes: [UTType] = [.audio, .mpeg4Movie]
     @State private var showLyrics = false
+    @State private var showMusicDownload = false
+    @State private var attribution: LocalImportMetadata?
     @State private var pendingRemoval: LocalTrack?
     @State private var draggingSeek = false
     @State private var seekValue = 0.0
@@ -28,6 +30,10 @@ public struct LocalWindow: View {
                     Text("LOCAL").font(.caption2.bold()).foregroundStyle(.secondary)
                     Spacer()
                     if player.importing { ProgressView().controlSize(.small) }
+                    Button { showMusicDownload = true } label: {
+                        Label("音乐下载", systemImage: "arrow.down.circle")
+                    }
+                    .accessibilityIdentifier("musicDownload")
                     Menu {
                         Button { importTypes = [.audio, .mpeg4Movie]; picker = true } label: { Label("导入音乐文件", systemImage: "music.note") }
                         Button { importTypes = [.folder]; picker = true } label: { Label("导入文件夹", systemImage: "folder") }
@@ -65,6 +71,20 @@ public struct LocalWindow: View {
                 handleImport(result)
             }
             .sheet(isPresented: $showLyrics) { nowPlaying }
+            .sheet(isPresented: $showMusicDownload) { MusicDownloadView(player: player) }
+            .sheet(isPresented: Binding(get: { attribution != nil }, set: { if !$0 { attribution = nil } })) {
+                if let info = attribution {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("音乐来源与许可").font(.title2.bold())
+                        Text(info.title).font(.headline)
+                        Text(info.artist)
+                        Text(info.source)
+                        Text(info.license).textSelection(.enabled)
+                        Text(info.sourcePage).font(.caption).textSelection(.enabled)
+                        Button("完成") { attribution = nil }
+                    }.padding(24)
+                }
+            }
             .alert("提示", isPresented: Binding(get: { player.error != nil }, set: { if !$0 { player.error = nil } })) {
                 Button("确定") { player.error = nil }
             } message: { Text(player.error ?? "") }
@@ -125,6 +145,7 @@ public struct LocalWindow: View {
                         }
                         .contextMenu {
                             Button("播放") { player.play(track, in: songs) }
+                            if let info = track.attribution { Button("查看来源与许可") { attribution = info } }
                             Button("移除", role: .destructive) { pendingRemoval = track }
                         }
                     }

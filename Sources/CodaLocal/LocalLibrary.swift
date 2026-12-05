@@ -2,6 +2,16 @@ import Foundation
 import AVFoundation
 import CryptoKit
 
+/// Optional attribution and fallback tags for an imported audio file.
+struct LocalImportMetadata: Codable, Equatable, Sendable {
+    let title: String
+    let artist: String
+    let album: String
+    let source: String
+    let license: String
+    let sourcePage: String
+}
+
 struct LocalTrack: Codable, Identifiable, Equatable, Sendable {
     let id: UUID
     let filename: String
@@ -11,6 +21,7 @@ struct LocalTrack: Codable, Identifiable, Equatable, Sendable {
     let duration: TimeInterval
     let digest: String
     var favorite = false
+    var attribution: LocalImportMetadata? = nil
 
     var subtitle: String {
         [artist, album].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -94,7 +105,7 @@ struct LocalLibrary: Sendable {
         return hash.finalize().map { String(format: "%02x", Int($0)) }.joined()
     }
 
-    func importTrack(_ source: URL, excluding digests: Set<String>) async throws -> LocalTrack? {
+    func importTrack(_ source: URL, excluding digests: Set<String>, attribution: LocalImportMetadata? = nil) async throws -> LocalTrack? {
         try Self.requireLocal(source)
         guard Self.extensions.contains(source.pathExtension.lowercased()) else { throw LocalLibraryError.unsupported }
         let hash = try Self.digest(source)
@@ -119,8 +130,10 @@ struct LocalLibrary: Sendable {
             let artist = await value(.commonKeyArtist)
             let album = await value(.commonKeyAlbumName)
             let track = LocalTrack(id: id, filename: source.lastPathComponent,
-                title: title.isEmpty ? source.deletingPathExtension().lastPathComponent : title,
-                artist: artist, album: album, duration: duration, digest: hash)
+                title: title.isEmpty ? (attribution?.title ?? source.deletingPathExtension().lastPathComponent) : title,
+                artist: artist.isEmpty ? (attribution?.artist ?? "") : artist,
+                album: album.isEmpty ? (attribution?.album ?? "") : album,
+                duration: duration, digest: hash, attribution: attribution)
             if let item = metadata.first(where: { $0.commonKey == .commonKeyArtwork }),
                let data = try? await item.load(.dataValue), !data.isEmpty, data.count <= 20_000_000 {
                 try? data.write(to: artworkURL(track), options: .atomic)

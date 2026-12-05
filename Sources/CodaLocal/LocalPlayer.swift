@@ -115,6 +115,32 @@ final class LocalPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
     }
 
+    /// Import a completed local file through the same decoder and deduplication path.
+    /// Returns false for an identical file already in the library.
+    func importCompletedFile(_ file: URL, attribution: LocalImportMetadata) async throws -> Bool {
+        guard available, !importing else {
+            throw NSError(domain: "Coda.LocalImport", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "曲库不可用或正在导入，请稍后重试。"])
+        }
+        importing = true
+        defer { importing = false }
+        let existing = Set(tracks.map(\.digest))
+        let library = self.library
+        let imported = try await Task.detached(priority: .userInitiated) {
+            try await library.importTrack(file, excluding: existing, attribution: attribution)
+        }.value
+        guard let track = imported else { return false }
+        do {
+            try Task.checkCancellation()
+            try library.save(tracks + [track])
+            tracks.append(track)
+            return true
+        } catch {
+            library.deleteFiles(track)
+            throw error
+        }
+    }
+
     func matching(_ query: String, favorites: Bool) -> [LocalTrack] {
         let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return tracks.filter { track in
