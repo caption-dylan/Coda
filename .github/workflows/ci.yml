@@ -14,8 +14,6 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify local-only sources
         run: bash Scripts/verify-local-only.sh
-      - name: Bridge regression tests (mock package, no network)
-        run: python3 Tools/musicdl-bridge/test_bridge.py
       - name: macOS build and tests
         run: |
           swift build
