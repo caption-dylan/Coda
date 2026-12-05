@@ -12,6 +12,8 @@ struct MusicDLSearchView: View {
     @State private var filter = ""
     @State private var results: [BridgeTrack] = []
     @State private var counts: [String: Int] = [:]
+    @State private var sourceErrors: [String: String] = [:]
+    @State private var progressText = "正在查询 musicdl 服务"
     @State private var task: Task<Void, Never>?
     @State private var message = ""
     @State private var showSources = false
@@ -46,7 +48,7 @@ struct MusicDLSearchView: View {
             if task != nil {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text("正在查询 musicdl 服务").font(.caption)
+                    Text(progressText).font(.caption)
                     Spacer()
                     Button("取消") { task?.cancel() }
                 }
@@ -55,6 +57,14 @@ struct MusicDLSearchView: View {
             if !counts.isEmpty {
                 Text(counts.sorted { $0.key < $1.key }.map { "\(MusicDLBridge.label($0.key)) \($0.value)" }.joined(separator: " · "))
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(3)
+            }
+            if !sourceErrors.isEmpty {
+                DisclosureGroup("异常音源（\(sourceErrors.count)）") {
+                    ForEach(sourceErrors.keys.sorted(), id: \.self) { source in
+                        Text(MusicDLBridge.label(source) + "： " + (sourceErrors[source] ?? ""))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
             Text("此页仅展示搜索元数据。请通过授权渠道取得文件，或使用原有开放音源下载页导入本地曲库。")
                 .font(.caption).foregroundStyle(.secondary)
@@ -109,7 +119,8 @@ struct MusicDLSearchView: View {
     private func connect() {
         guard task == nil else { return }
         let base = endpoint, secret = token
-        message = ""; version = ""; results = []; counts = [:]
+        message = ""; version = ""; results = []; counts = [:]; sourceErrors = [:]
+        progressText = "正在连接 musicdl 服务"
         task = Task {
             defer { task = nil }
             do {
@@ -128,15 +139,30 @@ struct MusicDLSearchView: View {
         guard task == nil, !selected.isEmpty, !version.isEmpty,
               !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let base = endpoint, secret = token, keyword = query, chosen = selected
-        results = []; counts = [:]; message = ""
+        results = []; counts = [:]; sourceErrors = [:]; message = ""
         task = Task {
             defer { task = nil }
             do {
-                let value = try await MusicDLBridge.search(base: base, token: secret, keyword: keyword, sources: chosen)
-                try Task.checkCancellation()
-                results = value.results
-                counts = value.counts
-                message = "共 \(results.count) 条结果。0 条也可能表示上游音源异常。"
+                // Return useful batches without waiting for every selected source.
+                let ordered = chosen.sorted()
+                for start in stride(from: 0, to: ordered.count, by: 5) {
+                    try Task.checkCancellation()
+                    let batch = Array(ordered[start..<min(start + 5, ordered.count)])
+                    progressText = "搜索 \(start + 1)–\(start + batch.count)/\(ordered.count)："
+                        + batch.map { MusicDLBridge.label($0) }.joined(separator: "、")
+                    do {
+                        let value = try await MusicDLBridge.search(base: base, token: secret, keyword: keyword, sources: Set(batch))
+                        try Task.checkCancellation()
+                        results.append(contentsOf: value.results)
+                        counts.merge(value.counts) { _, new in new }
+                        sourceErrors.merge(value.errors ?? [:]) { _, new in new }
+                    } catch {
+                        try Task.checkCancellation()
+                        for source in batch { sourceErrors[source] = error.localizedDescription }
+                    }
+                    message = "已处理 \(start + batch.count)/\(ordered.count) 个音源 · \(results.count) 条结果"
+                }
+                message = "搜索完成：\(results.count) 条结果，\(sourceErrors.count) 个音源异常。0 条不一定表示歌曲不存在。"
             } catch { message = Task.isCancelled ? "已取消。" : error.localizedDescription }
         }
     }

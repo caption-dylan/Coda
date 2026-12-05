@@ -19,6 +19,7 @@ struct BridgeTrack: Decodable, Identifiable {
 struct BridgeSearchResult: Decodable {
     let results: [BridgeTrack]
     let counts: [String: Int]
+    let errors: [String: String]?
 }
 
 enum MusicDLBridge {
@@ -141,8 +142,8 @@ enum MusicDLBridge {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.urlCredentialStorage = nil
-        config.timeoutIntervalForRequest = 255
-        config.timeoutIntervalForResource = 260
+        config.timeoutIntervalForRequest = path == "v1/search" ? 250 : 15
+        config.timeoutIntervalForResource = path == "v1/search" ? 255 : 20
         let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)

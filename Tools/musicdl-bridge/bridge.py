@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -17,6 +19,9 @@ MAX_REQUEST = 16384
 MAX_RESPONSE = 2 * 1024 * 1024
 MAX_SOURCES = 64
 TIMEOUT = 240
+SOURCE_TIMEOUT = 40
+PARALLEL_SOURCES = 5
+SEARCH_BUDGET = 200
 LOCK = threading.BoundedSemaphore(1)
 
 
@@ -84,22 +89,40 @@ class WorkerError(RuntimeError):
 def run_worker(payload, timeout=TIMEOUT):
     # The same interpreter/environment is used for startup and every search.
     # Logs are separate from the JSON response; never send a traceback to clients.
+    started = time.monotonic()
+    label = ",".join(payload.get("sources", [])) or payload["action"]
+    print(f"[musicdl] worker start: {label}", flush=True)
     with tempfile.TemporaryDirectory(prefix="coda-musicdl-result-") as directory:
         output = Path(directory) / "result.json"
         log = Path(directory) / "worker.log"
         with log.open("wb") as stream:
-            completed = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), "--worker", str(output)],
-                input=json.dumps(payload).encode("utf-8"), stdout=stream, stderr=subprocess.STDOUT,
-                timeout=timeout, cwd=directory,
-                env={**os.environ, "PYTHONUTF8": "1"},
-            )
-        if completed.returncode:
+            with subprocess.Popen(
+                [sys.executable, "-u", str(Path(__file__).resolve()), "--worker", str(output)],
+                stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT,
+                cwd=directory, env={**os.environ, "PYTHONUTF8": "1"},
+            ) as process:
+                try:
+                    process.communicate(input=json.dumps(payload).encode("utf-8"), timeout=min(5, timeout))
+                except subprocess.TimeoutExpired:
+                    while process.poll() is None:
+                        elapsed = time.monotonic() - started
+                        if elapsed >= timeout:
+                            process.kill()
+                            process.wait()
+                            print(f"[musicdl] worker timeout: {label} ({elapsed:.1f}s)", flush=True)
+                            raise subprocess.TimeoutExpired(process.args, timeout)
+                        print(f"[musicdl] worker running: {label} ({elapsed:.1f}s)", flush=True)
+                        try:
+                            process.wait(timeout=min(5, max(0.01, timeout - elapsed)))
+                        except subprocess.TimeoutExpired:
+                            pass
+                returncode = process.returncode
+        if returncode:
             # Keep full exception details local to the operator, not the HTTP client.
             with log.open("rb") as stream:
                 stream.seek(max(0, log.stat().st_size - 16000))
                 detail = stream.read().decode("utf-8", errors="replace")
-            print(f"[musicdl] {payload['action']} failed (exit {completed.returncode})", file=sys.stderr)
+            print(f"[musicdl] {label} failed (exit {returncode})", file=sys.stderr)
             print(detail, file=sys.stderr, flush=True)
             if "ModuleNotFoundError:" in detail or "ImportError:" in detail:
                 raise WorkerError("musicdl 或其依赖无法导入；请检查服务终端。", "dependency_import")
@@ -112,6 +135,7 @@ def run_worker(payload, timeout=TIMEOUT):
             raise WorkerError("musicdl 结果解析失败。", "invalid_result") from exc
         if not isinstance(result, dict):
             raise WorkerError("musicdl 结果格式错误。", "invalid_result")
+        print(f"[musicdl] worker done: {label} ({time.monotonic() - started:.1f}s)", flush=True)
         return result
 
 
@@ -126,12 +150,53 @@ def preflight():
     return result
 
 
+def search_sources(payload, source_timeout=SOURCE_TIMEOUT, budget=SEARCH_BUDGET):
+    """Run each source in a separate bounded worker. Retain successful results."""
+    chosen = payload["sources"]
+    deadline = time.monotonic() + budget
+    counts, errors, results = {}, {}, []
+
+    def search_one(source):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return source, None, "搜索总时限已到，未执行"
+        try:
+            response = run_worker(
+                {"action": "search", "keyword": payload["keyword"], "sources": [source]},
+                timeout=min(source_timeout, remaining),
+            )
+            rows = response.get("results")
+            if not isinstance(rows, list):
+                raise WorkerError("音源返回格式无效", "invalid_result")
+            print(f"[musicdl] source done: {source}, {len(rows)} result(s)", flush=True)
+            return source, rows, None
+        except subprocess.TimeoutExpired:
+            return source, None, "音源搜索超时"
+        except (WorkerError, OSError, ValueError) as exc:
+            print(f"[musicdl] source failed: {source}: {type(exc).__name__}", flush=True)
+            return source, None, str(exc) if isinstance(exc, WorkerError) else "音源工作进程异常"
+
+    with ThreadPoolExecutor(max_workers=min(PARALLEL_SOURCES, len(chosen))) as executor:
+        futures = [executor.submit(search_one, source) for source in chosen]
+        for future in as_completed(futures):
+            source, rows, error = future.result()
+            if error is not None:
+                errors[source] = error
+            else:
+                counts[source] = len(rows)
+                results.extend(rows)
+    return {"results": results, "counts": counts, "errors": errors}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "CodaMusicCatalog/1"
     def log_message(self, *_):
+        # Log only our fixed route and response status in reply(), never headers.
         pass
 
     def reply(self, status, payload):
+        route = self.path if self.path in {"/v1/search", "/v1/sources"} else "(unknown route)"
+        print(f"[HTTP] {self.command} {route} -> {status}", flush=True)
         body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -181,11 +246,17 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.reply(404, {"error": "Not found"})
             return
+        if any(source not in self.server.registry["sources"] for source in payload["sources"]):
+            self.reply(400, {"error": "Invalid source selection"})
+            return
+        print(f"[musicdl] search received: {len(payload['sources'])} source(s)", flush=True)
         if not LOCK.acquire(blocking=False):
             self.reply(429, {"error": "Another request is running"})
             return
         try:
-            result = run_worker(payload)
+            started = time.monotonic()
+            result = search_sources(payload)
+            print(f"[musicdl] search finished: {len(result['results'])} result(s), {len(result['errors'])} failed source(s), {time.monotonic() - started:.1f}s", flush=True)
             self.reply(200, result)
         except subprocess.TimeoutExpired:
             self.reply(504, {"error": "Source search timed out"})

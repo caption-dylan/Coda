@@ -48,6 +48,28 @@ class BridgeTests(unittest.TestCase):
                     bridge.run_worker({"action": "sources"}, timeout=10)
                 self.assertEqual(context.exception.code, "dependency_import")
 
+    def test_search_keeps_successful_sources(self):
+        def run(payload, timeout):
+            name = payload["sources"][0]
+            if name == "SlowMusicClient":
+                raise subprocess.TimeoutExpired("worker", timeout)
+            if name == "FailedMusicClient":
+                raise bridge.WorkerError("mock failure")
+            return {"results": [{"source": name, "title": "test"}], "counts": {name: 1}}
+        with patch.object(bridge, "run_worker", side_effect=run):
+            value = bridge.search_sources({"keyword": "test", "sources":
+                ["SlowMusicClient", "GoodMusicClient", "FailedMusicClient"]})
+        self.assertEqual(value["counts"], {"GoodMusicClient": 1})
+        self.assertEqual(len(value["results"]), 1)
+        self.assertEqual(set(value["errors"]), {"SlowMusicClient", "FailedMusicClient"})
+
+    def test_search_budget_expired(self):
+        with patch.object(bridge, "run_worker") as worker:
+            value = bridge.search_sources({"keyword": "test", "sources": ["TestMusicClient"]}, budget=0)
+        worker.assert_not_called()
+        self.assertEqual(value["results"], [])
+        self.assertIn("TestMusicClient", value["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()
