@@ -1,32 +1,23 @@
-name: CI
-
+name: Coda Local CI
 on:
+  push:
+    branches: [local-only]
   pull_request:
+    branches: [local-only]
   workflow_dispatch:
-
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build-and-test:
+  build:
     runs-on: macos-26
-    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
-      - name: Build
-        run: swift build
-
-      - name: Test
-        run: swift test
-
-      # Same invocation as release.yml, minus signing / notarization: the
-      # script's own ad-hoc signature is all an unsigned build gets.
-      - name: Build app (universal, unsigned)
+      - name: Verify local-only sources
+        run: bash Scripts/verify-local-only.sh
+      - name: macOS build and tests
         run: |
-          ARCHES="arm64 x86_64" \
-            Scripts/build-app.sh release
+          swift build
+          swift test
+          bash Scripts/build-app.sh release
+      - name: iOS simulator build
+        run: xcodebuild -project ios/CodaIOS.xcodeproj -scheme CodaIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
