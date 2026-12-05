@@ -98,7 +98,7 @@ struct MusicDownloadView: View {
             } message: { item in
                 Text(item.title + "\n" + item.license + "\n请遵守作者与平台的许可条件。")
             }
-        .sheet(isPresented: $showMusicDL) { MusicDLSearchView() }
+        .sheet(isPresented: $showMusicDL) { MusicDLSearchView(player: player) }
         .onDisappear { active?.cancel() }
     }
 

@@ -2,6 +2,11 @@ import SwiftUI
 
 @MainActor
 struct MusicDLSearchView: View {
+    @ObservedObject var player: LocalPlayer
+    @AppStorage("CodaMusicJamendoClientID") private var clientID = ""
+    @State private var lossless = false
+    @State private var downloadSelection: BridgeTrack?
+    @State private var imported: Set<String> = []
     @Environment(\.dismiss) private var dismiss
     @AppStorage("CodaMusicDLServiceURL") private var endpoint = ""
     @State private var token = ""
@@ -66,9 +71,14 @@ struct MusicDLSearchView: View {
                     }
                 }
             }
-            Text("此页仅展示搜索元数据。请通过授权渠道取得文件，或使用原有开放音源下载页导入本地曲库。")
+            if selected.contains("JamendoMusicClient") || results.contains(where: { $0.source == "JamendoMusicClient" }) {
+                TextField("Jamendo API Client ID（授权下载）", text: $clientID).textFieldStyle(.roundedBorder).disabled(task != nil)
+                Toggle("Jamendo 优先 FLAC", isOn: $lossless).disabled(task != nil)
+            }
+            Text("可核验下载许可的音源支持调用 musicdl 下载并导入；其他音源仅搜索。")
                 .font(.caption).foregroundStyle(.secondary)
             List(results) { row in
+                HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(row.title).font(.headline).lineLimit(2)
                     Text([row.artist, row.album].filter { !$0.isEmpty }.joined(separator: " · "))
@@ -79,6 +89,15 @@ struct MusicDLSearchView: View {
                         if !row.duration.isEmpty { Text(row.duration) }
                         if let size = row.size { Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
                     }.font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if imported.contains(row.id) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                } else if row.canRequestDownload {
+                    Button { downloadSelection = row } label: { Image(systemName: "arrow.down.circle") }
+                        .buttonStyle(.borderless).disabled(task != nil || player.importing)
+                        .accessibilityLabel("检查许可并下载 " + row.title)
+                }
                 }.padding(.vertical, 3)
             }.listStyle(.plain)
         }
@@ -113,7 +132,32 @@ struct MusicDLSearchView: View {
             .frame(minWidth: 400, minHeight: 480)
             #endif
         }
+        .confirmationDialog("检查下载许可并导入？", isPresented: Binding(
+            get: { downloadSelection != nil }, set: { if !$0 { downloadSelection = nil } }),
+            titleVisibility: .visible, presenting: downloadSelection) { row in
+                Button("下载到本地曲库") { downloadSelection = nil; download(row) }
+                Button("取消", role: .cancel) { downloadSelection = nil }
+            } message: { row in Text(row.title + " · " + MusicDLBridge.label(row.source)) }
         .onDisappear { task?.cancel() }
+    }
+
+    private func download(_ row: BridgeTrack) {
+        guard task == nil, !player.importing else { return }
+        let base = endpoint, secret = token, key = clientID, quality = lossless
+        progressText = "检查许可并下载：" + row.title
+        message = ""
+        task = Task {
+            defer { task = nil }
+            do {
+                let (file, attribution) = try await MusicDLBridge.download(base: base, token: secret,
+                    track: row, clientID: key, lossless: quality)
+                defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+                try Task.checkCancellation()
+                let added = try await player.importCompletedFile(file, attribution: attribution)
+                imported.insert(row.id)
+                message = added ? "已下载并导入：" + row.title : "本地曲库已有相同音频。"
+            } catch { message = Task.isCancelled ? "已取消。" : error.localizedDescription }
+        }
     }
 
     private func connect() {

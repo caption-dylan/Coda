@@ -14,6 +14,10 @@ struct BridgeTrack: Decodable, Identifiable {
     let format: String
     let duration: String
     let size: Int64?
+    let providerID: String?
+    var canRequestDownload: Bool {
+        providerID != nil && ["WikimediaCommonsMusicClient", "JamendoMusicClient"].contains(source)
+    }
 }
 
 struct BridgeSearchResult: Decodable {
@@ -154,6 +158,58 @@ enum MusicDLBridge {
             throw BridgeError.status(http.statusCode, detail.map { String($0.prefix(300)) })
         }
         return try JSONDecoder().decode(type, from: data)
+    }
+    struct DownloadMetadata: Decodable {
+        let ext: String
+        let license: String
+        let page: String
+    }
+    static func download(base: String, token: String, track: BridgeTrack, clientID: String,
+                         lossless: Bool) async throws -> (URL, LocalImportMetadata) {
+        guard track.canRequestDownload, let providerID = track.providerID else { throw BridgeError.badResponse }
+        struct Payload: Encodable {
+            let source: String
+            let provider_id: String
+            let client_id: String
+            let lossless: Bool
+        }
+        let baseURL = try endpoint(base)
+        let secret = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !secret.isEmpty, secret.rangeOfCharacter(from: .newlines) == nil else { throw BridgeError.missingToken }
+        var request = URLRequest(url: baseURL.appendingPathComponent("v1/download"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + secret, forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(Payload(source: track.source, provider_id: providerID,
+                                                            client_id: clientID, lossless: lossless))
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 200
+        config.timeoutIntervalForResource = 220
+        let session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (temporary, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard let http = response as? HTTPURLResponse else { throw BridgeError.badResponse }
+        let size = (try temporary.resourceValues(forKeys: [.fileSizeKey])).fileSize ?? 0
+        if http.statusCode != 200 {
+            let detail = size <= 16_384 ? (try? JSONDecoder().decode(Failure.self, from: Data(contentsOf: temporary)))?.error : nil
+            throw BridgeError.status(http.statusCode, detail)
+        }
+        guard size > 0, Int64(size) <= MusicCatalog.maximumBytes,
+              let header = http.value(forHTTPHeaderField: "X-Coda-Metadata"),
+              let data = Data(base64Encoded: header), data.count <= 8192,
+              let meta = try? JSONDecoder().decode(DownloadMetadata.self, from: data),
+              LocalLibrary.extensions.contains(meta.ext), !meta.license.isEmpty else { throw BridgeError.badResponse }
+        try Task.checkCancellation()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("music." + meta.ext)
+        do { try FileManager.default.moveItem(at: temporary, to: file) }
+        catch { try? FileManager.default.removeItem(at: directory); throw error }
+        return (file, LocalImportMetadata(title: track.title, artist: track.artist, album: track.album,
+                                         source: label(track.source), license: meta.license, sourcePage: meta.page))
     }
     static func sources(base: String, token: String) async throws -> BridgeSourceList {
         try await request(BridgeSourceList.self, base: base, token: token, path: "v1/sources")

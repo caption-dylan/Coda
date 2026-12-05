@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Metadata-only adapter for a separately installed, authorized musicdl package."""
+"""Search and authorized download adapter for an independently installed musicdl package."""
 import argparse
+import base64
+import re
+import shutil
+from authorized_download import SOURCES, MAX_AUDIO, EXTENSIONS, download_authorized, PermissionDenied
 import contextlib
 import hmac
 import json
@@ -35,7 +39,9 @@ def worker(output_path):
             from musicdl.modules import MusicClientBuilder
             from musicdl.musicdl import MusicClient
             names = list(MusicClientBuilder.REGISTERED_MODULES)
-            if request["action"] == "sources":
+            if request["action"] == "download":
+                result = download_authorized(request, output_path, directory)
+            elif request["action"] == "sources":
                 result = {"version": __version__, "sources": names}
             else:
                 chosen = request["sources"]
@@ -66,6 +72,7 @@ def worker(output_path):
                         size = getattr(song, "file_size_bytes", None)
                         rows.append({
                             "id": secrets.token_hex(12),
+                            "providerID": (str(song.identifier) if source in SOURCES and re.fullmatch(r"[0-9]{1,20}", str(getattr(song, "identifier", ""))) else None),
                             "source": source, "title": title,
                             "artist": clean(getattr(song, "singers", "")),
                             "album": clean(getattr(song, "album", "")),
@@ -86,7 +93,7 @@ class WorkerError(RuntimeError):
         self.code = code
 
 
-def run_worker(payload, timeout=TIMEOUT):
+def run_worker(payload, timeout=TIMEOUT, download_dir=None):
     # The same interpreter/environment is used for startup and every search.
     # Logs are separate from the JSON response; never send a traceback to clients.
     started = time.monotonic()
@@ -124,6 +131,8 @@ def run_worker(payload, timeout=TIMEOUT):
                 detail = stream.read().decode("utf-8", errors="replace")
             print(f"[musicdl] {label} failed (exit {returncode})", file=sys.stderr)
             print(detail, file=sys.stderr, flush=True)
+            if "PermissionDenied:" in detail:
+                raise WorkerError("曲目没有明确下载许可或格式不受支持。", "permission_denied")
             if "ModuleNotFoundError:" in detail or "ImportError:" in detail:
                 raise WorkerError("musicdl 或其依赖无法导入；请检查服务终端。", "dependency_import")
             raise WorkerError("musicdl 工作进程失败；请查看服务终端的异常。")
@@ -135,6 +144,14 @@ def run_worker(payload, timeout=TIMEOUT):
             raise WorkerError("musicdl 结果解析失败。", "invalid_result") from exc
         if not isinstance(result, dict):
             raise WorkerError("musicdl 结果格式错误。", "invalid_result")
+        if download_dir is not None:
+            ext = result.get("ext")
+            if ext not in EXTENSIONS:
+                raise WorkerError("下载格式无效", "invalid_result")
+            audio = Path(directory) / ("audio." + ext)
+            if not audio.is_file() or audio.is_symlink() or not 0 < audio.stat().st_size <= MAX_AUDIO:
+                raise WorkerError("下载文件无效", "invalid_result")
+            shutil.copyfile(audio, Path(download_dir) / audio.name)
         print(f"[musicdl] worker done: {label} ({time.monotonic() - started:.1f}s)", flush=True)
         return result
 
@@ -195,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, payload):
-        route = self.path if self.path in {"/v1/search", "/v1/sources"} else "(unknown route)"
+        route = self.path if self.path in {"/v1/search", "/v1/sources", "/v1/download"} else "(unknown route)"
         print(f"[HTTP] {self.command} {route} -> {status}", flush=True)
         body = json.dumps(payload, ensure_ascii=False).encode()
         self.send_response(status)
@@ -218,6 +235,53 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_request("POST")
 
+    def handle_download(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_REQUEST:
+                raise ValueError()
+            raw = json.loads(self.rfile.read(length))
+            source, provider_id = raw["source"], raw["provider_id"]
+            client_id, lossless = raw.get("client_id", ""), raw.get("lossless", False)
+            if (source not in SOURCES or source not in self.server.registry["sources"]
+                    or not isinstance(provider_id, str) or not re.fullmatch(r"[0-9]{1,20}", provider_id)
+                    or not isinstance(client_id, str) or len(client_id) > 128 or not isinstance(lossless, bool)):
+                raise ValueError()
+        except (ValueError, TypeError, KeyError):
+            self.reply(400, {"error": "Invalid authorized download request"})
+            return
+        if not LOCK.acquire(blocking=False):
+            self.reply(429, {"error": "Another request is running"})
+            return
+        try:
+            print(f"[musicdl] authorized download: {source}", flush=True)
+            with tempfile.TemporaryDirectory(prefix="coda-download-") as directory:
+                meta = run_worker({"action": "download", "source": source, "provider_id": provider_id,
+                                   "client_id": client_id, "lossless": lossless},
+                                  timeout=180, download_dir=directory)
+                audio = Path(directory) / ("audio." + meta["ext"])
+                header = base64.b64encode(json.dumps(meta, ensure_ascii=False).encode()).decode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(audio.stat().st_size))
+                self.send_header("X-Coda-Metadata", header)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                try:
+                    with audio.open("rb") as stream:
+                        shutil.copyfileobj(stream, self.wfile, length=65536)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                print("[HTTP] POST /v1/download -> 200", flush=True)
+        except subprocess.TimeoutExpired:
+            self.reply(504, {"error": "Download timed out"})
+        except WorkerError as exc:
+            self.reply(403 if exc.code == "permission_denied" else 502, {"error": str(exc), "code": exc.code})
+        except (OSError, ValueError):
+            self.reply(502, {"error": "Download failed"})
+        finally:
+            LOCK.release()
+
     def handle_request(self, method):
         if not self.authenticated():
             self.reply(401, {"error": "Unauthorized"})
@@ -225,6 +289,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and self.path == "/v1/sources":
             # The registry was checked before listening; no Python import on connection.
             self.reply(200, self.server.registry)
+            return
+        elif method == "POST" and self.path == "/v1/download":
+            self.handle_download()
             return
         elif method == "POST" and self.path == "/v1/search":
             try:
