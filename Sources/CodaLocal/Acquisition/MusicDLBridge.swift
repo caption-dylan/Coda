@@ -22,6 +22,7 @@ struct BridgeSearchResult: Decodable {
 }
 
 enum MusicDLBridge {
+    private struct Failure: Decodable { let error: String }
     // Snapshot of the upstream registry, shown even before connection.
     // A successful connection replaces this with the actual installed registry.
     static let knownSources = [
@@ -110,12 +111,12 @@ enum MusicDLBridge {
         return url
     }
     enum BridgeError: LocalizedError {
-        case invalidEndpoint, missingToken, status(Int), badResponse
+        case invalidEndpoint, missingToken, status(Int, String?), badResponse
         var errorDescription: String? {
             switch self {
             case .invalidEndpoint: return "请输入 HTTPS 服务地址；Mac 也支持本机 127.0.0.1。"
             case .missingToken: return "请输入 musicdl 服务访问令牌。"
-            case .status(let code): return "musicdl 服务返回 HTTP \(code)。请检查服务和音源状态。"
+            case .status(let code, let detail): return "musicdl 服务返回 HTTP \(code)。\(detail ?? "请检查服务终端和音源状态。")"
             case .badResponse: return "musicdl 服务返回了无效数据。"
             }
         }
@@ -146,8 +147,11 @@ enum MusicDLBridge {
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw BridgeError.badResponse }
-        guard http.statusCode == 200 else { throw BridgeError.status(http.statusCode) }
         guard data.count <= 2 * 1024 * 1024 else { throw BridgeError.badResponse }
+        guard http.statusCode == 200 else {
+            let detail = (try? JSONDecoder().decode(Failure.self, from: data))?.error
+            throw BridgeError.status(http.statusCode, detail.map { String($0.prefix(300)) })
+        }
         return try JSONDecoder().decode(type, from: data)
     }
     static func sources(base: String, token: String) async throws -> BridgeSourceList {

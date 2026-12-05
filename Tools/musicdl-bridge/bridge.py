@@ -3,7 +3,6 @@
 import argparse
 import contextlib
 import hmac
-import io
 import json
 import os
 import secrets
@@ -21,13 +20,12 @@ TIMEOUT = 240
 LOCK = threading.BoundedSemaphore(1)
 
 
-def worker():
+def worker(output_path):
     request = json.load(sys.stdin)
-    output = sys.stdout
     # Upstream emits Rich progress and logs; never mix those into JSON.
     with tempfile.TemporaryDirectory(prefix="coda-musicdl-") as directory:
         os.chdir(directory)
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stdout(sys.stderr):
             from musicdl import __version__
             from musicdl.modules import MusicClientBuilder
             from musicdl.musicdl import MusicClient
@@ -72,18 +70,60 @@ def worker():
                         })
                         counts[source] += 1
                 result = {"results": rows, "counts": counts}
-    json.dump(result, output, ensure_ascii=False)
+    # Use a separate result file: native extensions and Rich may write directly to stdout.
+    with open(output_path, "w", encoding="utf-8") as output:
+        json.dump(result, output, ensure_ascii=False)
 
 
-def run_worker(payload):
-    completed = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), "--worker"],
-        input=json.dumps(payload), capture_output=True, text=True, timeout=TIMEOUT,
-        cwd=tempfile.gettempdir(), env={**os.environ, "PYTHONUTF8": "1"},
-    )
-    if completed.returncode or len(completed.stdout.encode()) > MAX_RESPONSE:
-        raise RuntimeError("musicdl worker failed; check installed package and dependencies")
-    return json.loads(completed.stdout)
+class WorkerError(RuntimeError):
+    def __init__(self, message, code="worker_failed"):
+        super().__init__(message)
+        self.code = code
+
+
+def run_worker(payload, timeout=TIMEOUT):
+    # The same interpreter/environment is used for startup and every search.
+    # Logs are separate from the JSON response; never send a traceback to clients.
+    with tempfile.TemporaryDirectory(prefix="coda-musicdl-result-") as directory:
+        output = Path(directory) / "result.json"
+        log = Path(directory) / "worker.log"
+        with log.open("wb") as stream:
+            completed = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "--worker", str(output)],
+                input=json.dumps(payload).encode("utf-8"), stdout=stream, stderr=subprocess.STDOUT,
+                timeout=timeout, cwd=directory,
+                env={**os.environ, "PYTHONUTF8": "1"},
+            )
+        if completed.returncode:
+            # Keep full exception details local to the operator, not the HTTP client.
+            with log.open("rb") as stream:
+                stream.seek(max(0, log.stat().st_size - 16000))
+                detail = stream.read().decode("utf-8", errors="replace")
+            print(f"[musicdl] {payload['action']} failed (exit {completed.returncode})", file=sys.stderr)
+            print(detail, file=sys.stderr, flush=True)
+            if "ModuleNotFoundError:" in detail or "ImportError:" in detail:
+                raise WorkerError("musicdl 或其依赖无法导入；请检查服务终端。", "dependency_import")
+            raise WorkerError("musicdl 工作进程失败；请查看服务终端的异常。")
+        if not output.is_file() or output.stat().st_size > MAX_RESPONSE:
+            raise WorkerError("musicdl 未生成有效结果。", "invalid_result")
+        try:
+            result = json.loads(output.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise WorkerError("musicdl 结果解析失败。", "invalid_result") from exc
+        if not isinstance(result, dict):
+            raise WorkerError("musicdl 结果格式错误。", "invalid_result")
+        return result
+
+
+def preflight():
+    print(f"[musicdl] Python: {sys.executable} ({sys.version.split()[0]})", flush=True)
+    result = run_worker({"action": "sources"}, timeout=120)
+    names = result.get("sources")
+    version = result.get("version")
+    if not isinstance(version, str) or not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+        raise WorkerError("musicdl 注册表不兼容或为空。", "registry_invalid")
+    print(f"[musicdl] version {version}; {len(names)} registered sources", flush=True)
+    return result
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -98,7 +138,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def authenticated(self):
         actual = self.headers.get("Authorization", "")
@@ -115,7 +158,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(401, {"error": "Unauthorized"})
             return
         if method == "GET" and self.path == "/v1/sources":
-            payload = {"action": "sources"}
+            # The registry was checked before listening; no Python import on connection.
+            self.reply(200, self.server.registry)
+            return
         elif method == "POST" and self.path == "/v1/search":
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -144,23 +189,39 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, result)
         except subprocess.TimeoutExpired:
             self.reply(504, {"error": "Source search timed out"})
-        except (RuntimeError, ValueError):
-            self.reply(502, {"error": "musicdl unavailable or incompatible; check installation"})
+        except WorkerError as exc:
+            self.reply(502, {"error": str(exc), "code": exc.code})
+        except (OSError, ValueError) as exc:
+            print(f"[musicdl] worker communication failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+            self.reply(502, {"error": "musicdl 工作进程通信失败；请检查服务终端。", "code": "worker_io"})
         finally:
             LOCK.release()
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--worker", metavar="RESULT_FILE", help=argparse.SUPPRESS)
+    parser.add_argument("--check", action="store_true", help="Check musicdl imports and source registry, then exit")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     if args.worker:
-        worker()
+        worker(args.worker)
         return
+    try:
+        registry = preflight()
+    except subprocess.TimeoutExpired:
+        print("[musicdl] Startup check timed out after 120 seconds.", file=sys.stderr)
+        return 1
+    except (WorkerError, OSError) as exc:
+        print(f"[musicdl] Startup check failed: {exc}", file=sys.stderr)
+        print(f"[musicdl] Check dependencies with: {sys.executable} -m pip check", file=sys.stderr)
+        return 1
+    if args.check:
+        return 0
     token = os.environ.get("CODA_MUSICDL_TOKEN") or secrets.token_urlsafe(32)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.token = token
+    server.registry = registry
     print(f"Endpoint: http://127.0.0.1:{args.port}")
     print(f"Access token: {token}", flush=True)
     try:
@@ -172,4 +233,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
