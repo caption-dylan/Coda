@@ -13,6 +13,8 @@ struct MusicDLSearchView: View {
     @State private var sources = MusicDLBridge.knownSources
     @State private var selected = MusicDLBridge.defaultSources
     @State private var version = ""
+    @State private var downloadSources: Set<String> = []
+    @State private var onlyDownloadable = false
     @State private var query = ""
     @State private var filter = ""
     @State private var results: [BridgeTrack] = []
@@ -75,9 +77,17 @@ struct MusicDLSearchView: View {
                 TextField("Jamendo API Client ID（授权下载）", text: $clientID).textFieldStyle(.roundedBorder).disabled(task != nil)
                 Toggle("Jamendo 优先 FLAC", isOn: $lossless).disabled(task != nil)
             }
-            Text("可核验下载许可的音源支持调用 musicdl 下载并导入；其他音源仅搜索。")
-                .font(.caption).foregroundStyle(.secondary)
-            List(results) { row in
+            HStack {
+                Toggle("仅显示可申请下载", isOn: $onlyDownloadable)
+                Spacer()
+                Text("可申请下载 \(results.filter { unavailableReason($0) == nil }.count)/\(results.count)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if onlyDownloadable && !results.isEmpty && visibleResults.isEmpty {
+                Text("当前结果没有可核验下载许可的曲目；关闭筛选可查看全部结果。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            List(visibleResults) { row in
                 HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(row.title).font(.headline).lineLimit(2)
@@ -91,12 +101,24 @@ struct MusicDLSearchView: View {
                     }.font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if imported.contains(row.id) {
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                } else if row.canRequestDownload {
-                    Button { downloadSelection = row } label: { Image(systemName: "arrow.down.circle") }
-                        .buttonStyle(.borderless).disabled(task != nil || player.importing)
-                        .accessibilityLabel("检查许可并下载 " + row.title)
+                VStack(alignment: .trailing, spacing: 4) {
+                    if imported.contains(row.id) {
+                        Label("已导入", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green).font(.caption)
+                    } else {
+                        let reason = unavailableReason(row)
+                        Button { downloadSelection = row } label: {
+                            Label("下载", systemImage: "arrow.down.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(reason != nil || task != nil || player.importing)
+                        .accessibilityLabel("下载 " + row.title)
+                        if let reason {
+                            Text(reason).font(.caption2).foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                                .frame(maxWidth: 145, alignment: .trailing)
+                        }
+                    }
                 }
                 }.padding(.vertical, 3)
             }.listStyle(.plain)
@@ -141,8 +163,16 @@ struct MusicDLSearchView: View {
         .onDisappear { task?.cancel() }
     }
 
+    private var visibleResults: [BridgeTrack] {
+        onlyDownloadable ? results.filter { unavailableReason($0) == nil } : results
+    }
+
+    private func unavailableReason(_ row: BridgeTrack) -> String? {
+        row.downloadUnavailableReason(serviceSources: downloadSources, clientID: clientID)
+    }
+
     private func download(_ row: BridgeTrack) {
-        guard task == nil, !player.importing else { return }
+        guard task == nil, !player.importing, unavailableReason(row) == nil else { return }
         let base = endpoint, secret = token, key = clientID, quality = lossless
         progressText = "检查许可并下载：" + row.title
         message = ""
@@ -163,7 +193,7 @@ struct MusicDLSearchView: View {
     private func connect() {
         guard task == nil else { return }
         let base = endpoint, secret = token
-        message = ""; version = ""; results = []; counts = [:]; sourceErrors = [:]
+        message = ""; version = ""; downloadSources = []; results = []; counts = [:]; sourceErrors = [:]
         progressText = "正在连接 musicdl 服务"
         task = Task {
             defer { task = nil }
@@ -174,7 +204,9 @@ struct MusicDLSearchView: View {
                 selected = selected.intersection(sources)
                 if selected.isEmpty { selected = Set(sources).intersection(MusicDLBridge.defaultSources) }
                 version = value.version
-                message = "已连接，读取到 \(sources.count) 个注册音源。"
+                downloadSources = Set(value.downloadSources ?? [])
+                message = "已连接，读取到 \(sources.count) 个注册音源，\(downloadSources.count) 个授权下载音源。"
+                if value.downloadSources == nil { message += " 请更新并重启桥接服务以启用下载。" }
             } catch { message = Task.isCancelled ? "已取消。" : error.localizedDescription }
         }
     }

@@ -3,6 +3,7 @@ import Foundation
 struct BridgeSourceList: Decodable {
     let version: String
     let sources: [String]
+    let downloadSources: [String]?
 }
 
 struct BridgeTrack: Decodable, Identifiable {
@@ -16,7 +17,18 @@ struct BridgeTrack: Decodable, Identifiable {
     let size: Int64?
     let providerID: String?
     var canRequestDownload: Bool {
-        providerID != nil && ["WikimediaCommonsMusicClient", "JamendoMusicClient"].contains(source)
+        MusicDLBridge.authorizedDownloadSources.contains(source) &&
+        providerID?.range(of: #"^[0-9]{1,20}$"#, options: .regularExpression) != nil
+    }
+
+    func downloadUnavailableReason(serviceSources: Set<String>, clientID: String) -> String? {
+        guard MusicDLBridge.authorizedDownloadSources.contains(source) else { return "该音源暂仅支持搜索" }
+        guard serviceSources.contains(source) else { return "服务端未启用此下载接口，请更新并重启服务" }
+        guard canRequestDownload else { return "缺少有效的曲目 ID，请重新搜索" }
+        if source == "JamendoMusicClient", clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "请先填写 Jamendo Client ID"
+        }
+        return nil
     }
 }
 
@@ -28,6 +40,7 @@ struct BridgeSearchResult: Decodable {
 
 enum MusicDLBridge {
     private struct Failure: Decodable { let error: String }
+    static let authorizedDownloadSources: Set<String> = ["WikimediaCommonsMusicClient", "JamendoMusicClient"]
     // Snapshot of the upstream registry, shown even before connection.
     // A successful connection replaces this with the actual installed registry.
     static let knownSources = [

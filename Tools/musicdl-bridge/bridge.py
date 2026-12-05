@@ -359,7 +359,7 @@ def main():
     token = os.environ.get("CODA_MUSICDL_TOKEN") or secrets.token_urlsafe(32)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.token = token
-    server.registry = registry
+    server.registry = {**registry, "downloadSources": sorted(SOURCES.intersection(registry["sources"]))}
     print(f"Endpoint: http://127.0.0.1:{args.port}")
     print(f"Access token: {token}", flush=True)
     try:
