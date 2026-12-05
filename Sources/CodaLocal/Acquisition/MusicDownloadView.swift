@@ -6,6 +6,7 @@ struct MusicDownloadView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var source: MusicSource = .commons
     @State private var query = ""
+    @State private var showMusicDL = false
     @AppStorage("CodaMusicJamendoClientID") private var clientID = ""
     @State private var lossless = false
     @State private var results: [MusicResult] = []
@@ -23,6 +24,7 @@ struct MusicDownloadView: View {
             HStack {
                 Label("音乐下载", systemImage: "arrow.down.circle").font(.title2.bold())
                 Spacer()
+                Button("musicdl 多音源") { showMusicDL = true }.disabled(active != nil)
                 Button("完成") { dismiss() }
             }
             Text("只下载来源明确允许保存的音乐。下载完成并验证后加入本地曲库，不提供在线播放。")
@@ -96,6 +98,7 @@ struct MusicDownloadView: View {
             } message: { item in
                 Text(item.title + "\n" + item.license + "\n请遵守作者与平台的许可条件。")
             }
+        .sheet(isPresented: $showMusicDL) { MusicDLSearchView() }
         .onDisappear { active?.cancel() }
     }
 

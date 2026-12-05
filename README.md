@@ -28,9 +28,21 @@ iOS: 打开 ios/CodaIOS.xcodeproj，选择 CodaIOS scheme 和开发团队后构�
 
 ## 音乐搜索与下载
 
-参考 [musicdl](https://github.com/CharlesPikachu/musicdl) 的音源与搜索/下载分离设计（上游 e204b2e2）。musicdl 使用 PolyForm Noncommercial 1.0.0，README 限制未经许可的打包分发，因此本项目不复制、不打包或运行其 Python 实现；使用 Swift 原生官方 API 独立实现以下两个来源，并不等同于 musicdl 的完整音源列表。
+参考 [musicdl](https://github.com/CharlesPikachu/musicdl) 的音源与搜索/下载分离设计（上游 e204b2e2）。musicdl 使用 PolyForm Noncommercial 1.0.0，README 限制未经许可的打包分发，因此本项目不复制或打包其 Python 实现；使用 Swift 原生官方 API 独立实现以下两个来源，并不等同于 musicdl 的完整音源列表。
 
 - Wikimedia Commons：无需密钥，筛选明确开放许可/公有领域且系统可解码的文件格式。Commons 常见 Ogg 格式目前不支持。
 - Jamendo：需要自己的 API Client ID（https://developer.jamendo.com/），严格检查 `audiodownload_allowed`，可选 MP3 / FLAC。请遵守 API 使用条款及具体曲目许可，包括非商业限制。
 - 搜索、下载由用户主动触发；下载上限 150 MiB，支持进度和取消。仅 HTTPS 允许列表来源，限制重定向。先存临时文件，再用本地解码及 SHA-256 去重流程导入。保留来源、作者、许可和出处；曲库右键可查看。
-- 不内置其他平台的解析、第三方聚合、付费内容获取或 DRM 处理。不传输本地曲库。
+- 不内置付费内容获取或 DRM 处理。不传输本地曲库。
+
+### musicdl 多音源搜索（可选独立服务）
+
+新增独立 Python 元数据桥接服务，连接用户自行安装并有权使用的 musicdl。参考版本 2.14.2，启动后读取 MusicClientBuilder.REGISTERED_MODULES 的实际注册表。支持全选、常用华语、单选、多选、搜索结果来源和格式显示。默认五个华语音源。注册表覆盖不意味着每个上游接口都可用。
+
+在有独立 Python 环境且已按上游许可证取得并安装 musicdl 的 Mac 或服务器上：
+```sh
+python3 Tools/musicdl-bridge/bridge.py
+```
+终端显示本机地址和随机访问令牌。Mac 的音乐下载页面点击 musicdl 多音源，填写这两个值，连接后选择平台并搜索。令牌仅保存在该页面内存中。服务仅监听 127.0.0.1，不开放公网监听；iOS/iPadOS 必须使用自己管理、可信的 HTTPS 反向代理地址访问服务（不关闭 ATS）。请勿公开服务或令牌。客户端取消请求不保证上游工作立即终止；服务工作进程最多运行 240 秒。
+
+桥接只调用 musicdl 的注册表和搜索接口，并只返回歌曲元数据，不返回音频地址、凭证或原始响应，不调用 musicdl.download。授权下载仍使用已有 Wikimedia Commons / Jamendo 模块；其他歌曲可通过合法渠道获取后本地导入。未复制或集成 DRM、付费限制绕过或第三方签名服务。musicdl 依赖由使用者单独安装，不随应用分发。
